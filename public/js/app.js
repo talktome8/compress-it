@@ -17,7 +17,8 @@ const state = {
   estimateRevision: 0,
 };
 
-const MAX_IMAGE_UPLOAD_MB = 4;
+// Vercel payload budget, not an input size limit.
+const needsLocal = file => file.size > 4 * 1024 * 1024;
 const ESTIMATE_DELAY_MS = 700;
 
 // =============================================================================
@@ -287,6 +288,10 @@ function updateSizeEstimate() {
     setEstimateMessage("Add images to measure the output size.");
     return;
   }
+  if (state.files.some(needsLocal)) {
+    setEstimateMessage("Images over 4 MB stay on this device. Use JPEG or WebP for a target size. Animated images export as still frames.");
+    return;
+  }
   if (state.files.length > 5 || state.isCompressing) {
     setEstimateMessage("Output sizes will be shown after compression.");
     return;
@@ -310,9 +315,9 @@ function handleFiles(fileList) {
   if (state.isCompressing) return showToast("Wait for compression to finish", "warning");
   const files = Array.from(fileList);
   const validFiles = files.filter(file =>
-    isValidImageType(file) && file.size > 0 && file.size <= MAX_IMAGE_UPLOAD_MB * 1024 * 1024);
+    isValidImageType(file) && file.size > 0);
   const skipped = files.length - validFiles.length;
-  if (skipped) showToast(`${skipped} skipped (unsupported, empty or over 4 MB)`, "warning");
+  if (skipped) showToast(`${skipped} skipped (unsupported or empty)`, "warning");
   if (!validFiles.length) return;
 
   discardResults();
@@ -372,7 +377,8 @@ function updateFilesUI() {
       (file, index) => `
         <div class="file-item">
             <div class="file-thumb">
-                <img loading="lazy" decoding="async" src="${file.thumbnail}" alt="${escapeHTML(file.name)}">
+                ${needsLocal(file) ? '<img src="/favicon.svg" alt="Local processing">' :
+                  `<img loading="lazy" decoding="async" src="${file.thumbnail}" alt="${escapeHTML(file.name)}">`}
             </div>
             <div class="file-info">
                 <div class="file-name">${escapeHTML(file.name)}</div>
@@ -394,8 +400,27 @@ function updateFilesUI() {
 // Compression
 // =============================================================================
 
+function imageResult(file, blob) {
+  return {
+    success: true, blob, url: URL.createObjectURL(blob),
+    outputFormat: blob.type.split("/")[1], compressedSize: blob.size,
+    savingsPercent: Number(((1 - blob.size / file.size) * 100).toFixed(1)),
+  };
+}
+
+async function processLocal(file, settings) {
+  try {
+    const { compressLocal } = await import("./local-image.js");
+    const { blob, preview } = await compressLocal(file, settings);
+    return { ...imageResult(file, blob), preview };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+}
+
 // Keep the upload and its output in one request on the same serverless instance.
 async function compressOne(file, settings) {
+  if (needsLocal(file)) return processLocal(file, settings);
   const body = new FormData();
   body.append("images", file);
   for (const [key, value] of Object.entries(settings)) body.append(key, value);
@@ -407,12 +432,9 @@ async function compressOne(file, settings) {
       if (response.ok && response.headers.get("Content-Type")?.startsWith("image/")) {
         const blob = await response.blob();
         if (!blob.size) throw new Error("Empty response");
-        return {
-          success: true, blob, url: URL.createObjectURL(blob),
-          outputFormat: blob.type.split("/")[1], compressedSize: blob.size,
-          savingsPercent: Number(((1 - blob.size / file.size) * 100).toFixed(1)),
-        };
+        return imageResult(file, blob);
       }
+      if (response.status === 413) return processLocal(file, settings);
       if (response.status !== 429 && response.status < 500) {
         const error = await response.json().catch(() => ({}));
         return { success: false, error: error.error || `Request failed (${response.status})` };
@@ -452,13 +474,17 @@ async function handleCompress() {
   }
 
   try {
-    await Promise.all(Array.from({ length: Math.min(3, total) }, worker));
+    const concurrency = state.files.some(needsLocal) ? 1 : Math.min(3, total);
+    await Promise.all(Array.from({ length: concurrency }, worker));
     const good = state.results.filter(result => result.success);
     showResults({
       totalOriginalSize: good.reduce((sum, r) => sum + r.originalSize, 0),
       totalCompressedSize: good.reduce((sum, r) => sum + r.compressedSize, 0),
     });
-    const message = `${good.length} of ${total} compressed · ${total - good.length} failed`;
+    const above = settings.targetSizeKB > 0
+      ? good.filter(r => r.compressedSize > settings.targetSizeKB * 1024).length : 0;
+    const message = `${good.length} of ${total} compressed · ${total - good.length} failed` +
+      (above ? ` · ${above} above target` : "");
     setEstimateMessage(message);
     showToast(message, good.length === total ? "success" : "warning");
   } finally {
@@ -522,7 +548,7 @@ function showResults(data) {
       return `
             <div class="result-card">
                 <div class="result-preview" onclick="openPreview(${index})">
-                    <img loading="lazy" decoding="async" src="${getPreviewSource(result)}" alt="${escapeHTML(
+                    <img loading="lazy" decoding="async" src="${result.preview || getPreviewSource(result)}" alt="${escapeHTML(
         result.originalName,
       )}">
                     <div class="result-preview-overlay">
@@ -626,6 +652,14 @@ async function downloadAll() {
     `;
 
   try {
+    const bytes = successfulResults.reduce((sum, r) => sum + r.blob.size, 0);
+    // Open the picker while the download click still has user activation.
+    const handle = bytes > 256 * 1024 * 1024 && window.showSaveFilePicker
+      ? await window.showSaveFilePicker({
+          suggestedName: `compressed-images-${Date.now()}.zip`,
+          types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }],
+        })
+      : null;
     const { downloadZip } = await import("./client-zip.js");
     const used = new Set();
     const files = successfulResults.map(result => {
@@ -637,6 +671,11 @@ async function downloadAll() {
       used.add(name.toLowerCase());
       return { name, input: result.blob };
     });
+    if (handle) {
+      await downloadZip(files).body.pipeTo(await handle.createWritable());
+      showToast("ZIP saved", "success");
+      return;
+    }
     const blob = await downloadZip(files).blob();
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -649,6 +688,7 @@ async function downloadAll() {
 
     showToast("Download started", "success");
   } catch (error) {
+    if (error.name === "AbortError") return;
     console.error("Download error:", error);
     showToast("Failed to download files", "error");
   } finally {
@@ -692,6 +732,8 @@ function openPreview(index) {
  * Close preview modal
  */
 function closePreview() {
+  elements.previewOriginal.removeAttribute("src");
+  elements.previewCompressed.removeAttribute("src");
   elements.previewModal.classList.remove("active");
   document.body.style.overflow = "";
 }
