@@ -24,3 +24,4 @@ npm-debug.log*
 dist/
 build/
 .vercel
+public/js/client-zip.js

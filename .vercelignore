@@ -6,3 +6,6 @@ compress-it/
 uploads/
 compressed/
 *.log
+.env*
+dist/
+test/

@@ -132,15 +132,6 @@ function createThumbnail(file) {
   return URL.createObjectURL(file);
 }
 
-function readImageDimensions(src) {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
-    img.onerror = () => resolve(null);
-    img.src = src;
-  });
-}
-
 /**
  * Validate file type
  */
@@ -149,26 +140,17 @@ function isValidImageType(file) {
   return validTypes.includes(file.type);
 }
 
-function base64ToBlob(base64, mimeType) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mimeType || "application/octet-stream" });
-}
-
-function getCompressedObjectUrl(result) {
-  if (!result.compressedData) return null;
-  const blob = base64ToBlob(result.compressedData, result.mimeType);
-  return URL.createObjectURL(blob);
-}
-
 function getPreviewSource(result) {
-  if (result.compressedData) {
-    return `data:${result.mimeType || "image/jpeg"};base64,${result.compressedData}`;
+  return result.url;
+}
+
+function discardResults() {
+  for (const result of state.results) {
+    if (result.url) URL.revokeObjectURL(result.url);
   }
-  return `/api/preview/${result.compressedFilename}`;
+  state.results = [];
+  elements.resultsGrid.replaceChildren();
+  elements.resultsSection.style.display = "none";
 }
 
 function getCompressionSettings() {
@@ -305,6 +287,10 @@ function updateSizeEstimate() {
     setEstimateMessage("Add images to measure the output size.");
     return;
   }
+  if (state.files.length > 5 || state.isCompressing) {
+    setEstimateMessage("Output sizes will be shown after compression.");
+    return;
+  }
   setEstimateMessage("Waiting to measure with the compression engine...", "loading");
   const revision = state.estimateRevision;
   state.estimateTimer = setTimeout(
@@ -321,47 +307,18 @@ function updateSizeEstimate() {
  * Handle file selection
  */
 function handleFiles(fileList) {
-  const validFiles = Array.from(fileList).filter((file) => {
-    if (!isValidImageType(file)) {
-      showToast(`${file.name} is not a supported image type`, "error");
-      return false;
-    }
-    if (file.size > MAX_IMAGE_UPLOAD_MB * 1024 * 1024) {
-      showToast(
-        `${file.name} exceeds the ${MAX_IMAGE_UPLOAD_MB}MB browser image limit`,
-        "error",
-      );
-      return false;
-    }
-    return true;
-  });
+  if (state.isCompressing) return showToast("Wait for compression to finish", "warning");
+  const files = Array.from(fileList);
+  const validFiles = files.filter(file =>
+    isValidImageType(file) && file.size > 0 && file.size <= MAX_IMAGE_UPLOAD_MB * 1024 * 1024);
+  const skipped = files.length - validFiles.length;
+  if (skipped) showToast(`${skipped} skipped (unsupported, empty or over 4 MB)`, "warning");
+  if (!validFiles.length) return;
 
-  if (validFiles.length === 0) return;
-
-  if (state.files.length + validFiles.length > 20) {
-    showToast("Maximum 20 files allowed", "warning");
-    return;
+  discardResults();
+  for (const file of validFiles) {
+    state.files.push({ file, thumbnail: createThumbnail(file), name: file.name, size: file.size });
   }
-
-  // Add files to state
-  validFiles.forEach((file) => {
-    const thumbnail = createThumbnail(file);
-    const fileInfo = {
-      file,
-      thumbnail,
-      name: file.name,
-      size: file.size,
-      width: null,
-      height: null,
-    };
-    state.files.push(fileInfo);
-    readImageDimensions(thumbnail).then((dimensions) => {
-      if (!dimensions) return;
-      fileInfo.width = dimensions.width;
-      fileInfo.height = dimensions.height;
-      updateSizeEstimate();
-    });
-  });
 
   updateFilesUI();
   updateSizeEstimate();
@@ -372,6 +329,8 @@ function handleFiles(fileList) {
  * Remove a file from the list
  */
 function removeFile(index) {
+  if (state.isCompressing) return;
+  discardResults();
   URL.revokeObjectURL(state.files[index].thumbnail);
   state.files.splice(index, 1);
   updateFilesUI();
@@ -382,11 +341,12 @@ function removeFile(index) {
  * Clear all files
  */
 function clearAllFiles() {
+  if (state.isCompressing) return;
   clearTimeout(state.estimateTimer);
   if (state.estimateController) state.estimateController.abort();
   state.files.forEach((f) => URL.revokeObjectURL(f.thumbnail));
   state.files = [];
-  state.results = [];
+  discardResults();
   state.estimateCache.clear();
   updateFilesUI();
   elements.resultsSection.style.display = "none";
@@ -412,7 +372,7 @@ function updateFilesUI() {
       (file, index) => `
         <div class="file-item">
             <div class="file-thumb">
-                <img src="${file.thumbnail}" alt="${escapeHTML(file.name)}">
+                <img loading="lazy" decoding="async" src="${file.thumbnail}" alt="${escapeHTML(file.name)}">
             </div>
             <div class="file-info">
                 <div class="file-name">${escapeHTML(file.name)}</div>
@@ -434,97 +394,77 @@ function updateFilesUI() {
 // Compression
 // =============================================================================
 
-/**
- * Upload files to server
- */
-async function uploadFiles() {
-  const formData = new FormData();
-  state.files.forEach((f) => formData.append("images", f.file));
-
-  const response = await fetch("/api/upload", {
-    method: "POST",
-    body: formData,
-  });
-
-  if (!response.ok) {
-    const error = await response.json();
-    throw new Error(error.error || "Upload failed");
+// Keep the upload and its output in one request on the same serverless instance.
+async function compressOne(file, settings) {
+  const body = new FormData();
+  body.append("images", file);
+  for (const [key, value] of Object.entries(settings)) body.append(key, value);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch("/api/compress-image", {
+        method: "POST", body, signal: AbortSignal.timeout(65000),
+      });
+      if (response.ok && response.headers.get("Content-Type")?.startsWith("image/")) {
+        const blob = await response.blob();
+        if (!blob.size) throw new Error("Empty response");
+        return {
+          success: true, blob, url: URL.createObjectURL(blob),
+          outputFormat: blob.type.split("/")[1], compressedSize: blob.size,
+          savingsPercent: Number(((1 - blob.size / file.size) * 100).toFixed(1)),
+        };
+      }
+      if (response.status !== 429 && response.status < 500) {
+        const error = await response.json().catch(() => ({}));
+        return { success: false, error: error.error || `Request failed (${response.status})` };
+      }
+    } catch (error) {
+      if (attempt === 2) return { success: false, error: error.message };
+    }
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
   }
-
-  return response.json();
+  return { success: false, error: "Service temporarily unavailable" };
 }
 
-/**
- * Compress uploaded files
- */
-async function compressFiles(uploadedFiles) {
-  const settings = getCompressionSettings();
-
-  const response = await fetch("/api/compress", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      files: uploadedFiles,
-      settings,
-    }),
-  });
-
-  if (!response.ok) {
-    const error = await response.json();
-    throw new Error(error.error || "Compression failed");
-  }
-
-  return response.json();
-}
-
-/**
- * Handle compress button click
- */
 async function handleCompress() {
-  if (state.files.length === 0 || state.isCompressing) return;
-
+  const total = state.files.length;
+  if (!total || state.isCompressing) return;
+  const settings = getCompressionSettings();
   state.isCompressing = true;
+  updateSizeEstimate();
+  discardResults();
+  elements.filesSection.inert = elements.settingsSection.inert = true;
   elements.compressBtn.disabled = true;
   elements.progressSection.style.display = "block";
-  elements.resultsSection.style.display = "none";
+  updateProgress(0, total);
+  elements.progressSection.scrollIntoView({ block: "nearest" });
+
+  let next = 0, completed = 0;
+  async function worker() {
+    while (next < total) {
+      const index = next++;
+      const { file, thumbnail } = state.files[index];
+      const result = await compressOne(file, settings);
+      state.results[index] = {
+        ...result, originalThumbnail: thumbnail, originalName: file.name, originalSize: file.size,
+      };
+      updateProgress(++completed, total);
+    }
+  }
 
   try {
-    // Update progress - uploading
-    updateProgress(0, state.files.length, "Uploading images...");
-
-    // Upload files
-    const uploadResult = await uploadFiles();
-
-    // Update progress - compressing
-    updateProgress(50, 100, "Compressing images...");
-
-    // Compress files
-    const compressionResult = await compressFiles(uploadResult.files);
-
-    // Update progress - complete
-    updateProgress(100, 100, "Complete!");
-
-    // Store results
-    state.results = compressionResult.results.map((result, index) => ({
-      ...result,
-      originalThumbnail: state.files[index].thumbnail,
-    }));
-
-    // Show results
-    setTimeout(() => {
-      elements.progressSection.style.display = "none";
-      showResults(compressionResult);
-    }, 500);
-
-    showToast("Compression complete!", "success");
-  } catch (error) {
-    console.error("Compression error:", error);
-    showToast(error.message || "Compression failed", "error");
-    elements.progressSection.style.display = "none";
+    await Promise.all(Array.from({ length: Math.min(3, total) }, worker));
+    const good = state.results.filter(result => result.success);
+    showResults({
+      totalOriginalSize: good.reduce((sum, r) => sum + r.originalSize, 0),
+      totalCompressedSize: good.reduce((sum, r) => sum + r.compressedSize, 0),
+    });
+    const message = `${good.length} of ${total} compressed · ${total - good.length} failed`;
+    setEstimateMessage(message);
+    showToast(message, good.length === total ? "success" : "warning");
   } finally {
+    elements.progressSection.style.display = "none";
     state.isCompressing = false;
+    elements.filesSection.inert = elements.settingsSection.inert = false;
     elements.compressBtn.disabled = false;
   }
 }
@@ -556,7 +496,7 @@ function showResults(data) {
 
   const savedPercent =
     ((data.totalOriginalSize - data.totalCompressedSize) /
-      data.totalOriginalSize) *
+      (data.totalOriginalSize || 1)) *
     100;
   elements.totalSaved.textContent =
     savedPercent < 0
@@ -582,7 +522,7 @@ function showResults(data) {
       return `
             <div class="result-card">
                 <div class="result-preview" onclick="openPreview(${index})">
-                    <img src="${getPreviewSource(result)}" alt="${escapeHTML(
+                    <img loading="lazy" decoding="async" src="${getPreviewSource(result)}" alt="${escapeHTML(
         result.originalName,
       )}">
                     <div class="result-preview-overlay">
@@ -649,19 +589,11 @@ function downloadSingle(index) {
   // Use original filename with new extension (if format changed)
   const originalBaseName = result.originalName.replace(/\.[^.]+$/, "");
   const downloadName = originalBaseName + getExtension(result.outputFormat);
-  const objectUrl = getCompressedObjectUrl(result);
-  link.href =
-    objectUrl ||
-    `/api/download/${result.compressedFilename}?name=${encodeURIComponent(
-      downloadName,
-    )}`;
+  link.href = result.url;
   link.download = downloadName;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  if (objectUrl) {
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-  }
 }
 
 /**
@@ -694,36 +626,18 @@ async function downloadAll() {
     `;
 
   try {
-    if (successfulResults.every((result) => result.compressedData)) {
-      successfulResults.forEach((result) => {
-        downloadSingle(state.results.indexOf(result));
-      });
-      showToast("Downloads started", "success");
-      return;
-    }
-
-    const files = successfulResults.map((result) => ({
-      compressedFilename: result.compressedFilename,
-      // Use original filename with new extension (if format changed)
-      downloadName:
-        result.originalName.replace(/\.[^.]+$/, "") +
-        getExtension(result.outputFormat),
-    }));
-
-    const response = await fetch("/api/download-zip", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ files }),
+    const { downloadZip } = await import("./client-zip.js");
+    const used = new Set();
+    const files = successfulResults.map(result => {
+      const base = result.originalName.replace(/\.[^.]+$/, "").replace(/[\\/:*?"<>|]/g, "_");
+      const ext = getExtension(result.outputFormat);
+      let name = base + ext;
+      let suffix = 2;
+      while (used.has(name.toLowerCase())) name = `${base} (${suffix++})${ext}`;
+      used.add(name.toLowerCase());
+      return { name, input: result.blob };
     });
-
-    if (!response.ok) {
-      throw new Error("Failed to create ZIP");
-    }
-
-    // Download the zip file
-    const blob = await response.blob();
+    const blob = await downloadZip(files).blob();
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -731,7 +645,7 @@ async function downloadAll() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
 
     showToast("Download started", "success");
   } catch (error) {
@@ -790,19 +704,6 @@ function closePreview() {
  * Reset application state
  */
 function reset() {
-  // Clean up server files
-  const fileIds = state.results.filter((r) => r.success).map((r) => r.id);
-
-  if (fileIds.length > 0) {
-    fetch("/api/cleanup", {
-      method: "DELETE",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ fileIds }),
-    }).catch(console.error);
-  }
-
   // Reset state
   clearAllFiles();
 

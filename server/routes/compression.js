@@ -60,7 +60,7 @@ const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: maxImageUploadMB * 1024 * 1024,
+    fileSize: maxImageUploadMB * 1024 * 1024 + 1, // Multer stops at the boundary.
     files: 20, // Max 20 files per request
   },
 });
@@ -97,6 +97,28 @@ function toUploadedFile(file) {
     mimetype: file.mimetype,
   };
 }
+
+/**
+ * Process one image without relying on persistent serverless storage.
+ */
+router.post("/compress-image", upload.single("images"), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "Missing image" });
+  try {
+    const result = await compressionService.compressImage(
+      toUploadedFile(req.file), normalizeCompressionSettings(req.body),
+      { writeOutput: false, includeData: false, returnBuffer: true },
+    );
+    if (!result.success) return res.status(422).json({ error: "Unable to process image" });
+    if (isServerless && result.compressedSize > 4 * 1024 * 1024) {
+      return res.status(413).json({ error: "Output exceeds 4 MB. Reduce quality or dimensions." });
+    }
+    res.set("Cache-Control", "no-store").type(result.mimeType).send(result.buffer);
+  } catch {
+    res.status(500).json({ error: "Compression failed" });
+  } finally {
+    await fs.unlink(req.file.path).catch(() => {});
+  }
+});
 
 /**
  * POST /api/upload

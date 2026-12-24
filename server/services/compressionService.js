@@ -233,6 +233,14 @@ async function compressImage(file, settings, options = {}) {
       outputBuffer = await renderAtQuality(quality);
     }
 
+    // Avoid enlarging an already optimized original, including in size estimates.
+    if (outputBuffer.length >= originalSize && !resizeWidth && !resizeHeight &&
+        outputFormat === "original" && metadata.format === format) {
+      outputBuffer = await fs.readFile(inputPath);
+      actualQuality = null;
+      targetMatched = Boolean(targetBytes && originalSize <= targetBytes);
+    }
+
     if (writeOutput) {
       await fs.writeFile(outputPath, outputBuffer);
     }
@@ -256,6 +264,7 @@ async function compressImage(file, settings, options = {}) {
       savingsPercent: parseFloat(savingsPercent),
       compressedFilename: outputFilename,
       compressedData,
+      buffer: options.returnBuffer ? outputBuffer : undefined,
       mimeType: `image/${format === "jpeg" ? "jpeg" : format}`,
       outputFormat: format,
       actualQuality,
